@@ -17,7 +17,7 @@
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,7 +151,10 @@ pub fn read_snapshot() -> Result<Snapshot, String> {
             features: Features::default(),
         });
     }
-    let features = with_control(&device, |fd| read_all(fd, &device))?;
+    let (sources, sinks) = release_pipewire();
+    let features = with_control(&device, |fd| read_all(fd, &device));
+    restore_pipewire(&sources, &sinks);
+    let features = features?;
     let device = primary_device().unwrap_or(device);
     Ok(Snapshot {
         playback_pcm: playback_present(device.card_index),
@@ -177,6 +180,41 @@ pub fn set_feature_fast(selector: u8, channel: u8, on: bool) -> Result<bool, Str
     Ok(true)
 }
 
+/// Read the four switches through the kernel helper. `Ok(None)` means the
+/// helper is not installed, and the caller should leave the sound driver alone.
+pub fn read_helper() -> Result<Option<Features>, String> {
+    let mut file = match std::fs::File::open("/dev/minifuse_cmd") {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("The MiniFuse helper is there but would not open ({err}).")),
+    };
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
+        .map_err(|err| format!("The MiniFuse helper did not answer ({err})."))?;
+    let mut parts = text.split_whitespace();
+    let inst0 = parts.next();
+    let inst1 = parts.next();
+    let phantom = parts.next();
+    let direct = parts.next();
+    match (inst0, inst1, phantom, direct, parts.next()) {
+        (Some(inst0), Some(inst1), Some(phantom), Some(direct), None) => Ok(Some(Features {
+            inst: [helper_bit(inst0)?, helper_bit(inst1)?],
+            phantom: helper_bit(phantom)?,
+            direct: helper_bit(direct)?,
+        })),
+        _ => Err("The MiniFuse helper returned a switch line this app does not understand.".into()),
+    }
+}
+
+fn helper_bit(token: &str) -> Result<Option<bool>, String> {
+    match token {
+        "1" => Ok(Some(true)),
+        "0" => Ok(Some(false)),
+        "-" => Ok(None),
+        _ => Err("The MiniFuse helper returned a switch line this app does not understand.".into()),
+    }
+}
+
 pub fn set_feature(selector: u8, channel: u8, on: bool) -> Result<Snapshot, String> {
     let device = primary_device().ok_or_else(|| "No MiniFuse is connected.".to_string())?;
     if device.model.installer {
@@ -186,12 +224,12 @@ pub fn set_feature(selector: u8, channel: u8, on: bool) -> Result<Snapshot, Stri
     // reports a missing device. The mic is quiet only while that happens.
     let saved_sink = pactl_line(&["get-default-sink"]);
     let saved_source = pactl_line(&["get-default-source"]);
-    release_pipewire();
+    let (sources, sinks) = release_pipewire();
     let features = with_control(&device, |fd| {
         write_feature(fd, selector, channel, on)?;
         read_all(fd, &device)
     });
-    restore_pipewire();
+    restore_pipewire(&sources, &sinks);
     restore_default("sink", &saved_sink);
     restore_default("source", &saved_source);
     let features = features?;
@@ -236,7 +274,13 @@ fn pactl_line(args: &[&str]) -> String {
 }
 
 fn pactl_ok(args: &[&str]) -> bool {
-    Command::new("/usr/bin/pactl").args(args).status().map(|status| status.success()).unwrap_or(false)
+    Command::new("/usr/bin/pactl")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn minifuse_nodes(kind: &str) -> Vec<String> {
@@ -258,53 +302,34 @@ fn minifuse_nodes(kind: &str) -> Vec<String> {
     names
 }
 
-fn node_state(kind: &str, name: &str) -> Option<String> {
-    pactl_line(&["list", "short", kind]).lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let _index = parts.next()?;
-        if parts.next()? != name {
-            return None;
-        }
-        Some(parts.last()?.to_string())
-    })
+fn release_pipewire() -> (Vec<String>, Vec<String>) {
+    let sources = minifuse_nodes("sources");
+    let sinks = minifuse_nodes("sinks");
+    for name in &sources {
+        let _ = pactl_ok(&["suspend-source", name, "1"]);
+    }
+    for name in &sinks {
+        let _ = pactl_ok(&["suspend-sink", name, "1"]);
+    }
+    thread::sleep(Duration::from_millis(20));
+    (sources, sinks)
 }
 
-fn release_pipewire() {
-    for name in minifuse_nodes("sources") {
-        let _ = pactl_ok(&["suspend-source", &name, "1"]);
-    }
-    for name in minifuse_nodes("sinks") {
-        let _ = pactl_ok(&["suspend-sink", &name, "1"]);
-    }
+fn restore_pipewire(sources: &[String], sinks: &[String]) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(300) {
-        let busy = minifuse_nodes("sources").iter().any(|name| node_state("sources", name).as_deref() == Some("RUNNING"))
-            || minifuse_nodes("sinks").iter().any(|name| node_state("sinks", name).as_deref() == Some("RUNNING"));
-        if !busy {
+    let mut source_back = sources.is_empty();
+    let mut sink_back = sinks.is_empty();
+    while start.elapsed() < Duration::from_millis(450) && (!source_back || !sink_back) {
+        if !source_back {
+            source_back = sources.iter().all(|name| pactl_ok(&["suspend-source", name, "0"]));
+        }
+        if !sink_back {
+            sink_back = sinks.iter().all(|name| pactl_ok(&["suspend-sink", name, "0"]));
+        }
+        if source_back && sink_back {
             return;
         }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn restore_pipewire() {
-    let start = Instant::now();
-    loop {
-        let sources = minifuse_nodes("sources");
-        let sinks = minifuse_nodes("sinks");
-        if !sources.is_empty() && !sinks.is_empty() {
-            for name in &sources {
-                let _ = pactl_ok(&["suspend-source", name, "0"]);
-            }
-            for name in &sinks {
-                let _ = pactl_ok(&["suspend-sink", name, "0"]);
-            }
-            return;
-        }
-        if start.elapsed() > Duration::from_millis(700) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -366,25 +391,29 @@ fn with_control<T>(device: &DeviceInfo, body: impl FnOnce(i32) -> Result<T, Stri
     let result = body(fd);
     let _ = release_interface(fd);
     let mut attached = false;
-    for _ in 0..10 {
+    for _ in 0..8 {
         let rc = interface_ioctl(fd, 0, USBDEVFS_CONNECT);
         if rc == 1 || driver_bound(device) {
             attached = true;
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !driver_bound_iface(device, 1) {
+        let _ = interface_ioctl(fd, 1, USBDEVFS_CONNECT);
+    }
+    if !driver_bound_iface(device, 2) {
+        let _ = interface_ioctl(fd, 2, USBDEVFS_CONNECT);
     }
     let _ = interface_ioctl(fd, 3, USBDEVFS_CONNECT);
     let _ = interface_ioctl(fd, 4, USBDEVFS_CONNECT);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(400) {
-        if driver_bound(device) {
+    while start.elapsed() < Duration::from_millis(250) {
+        if driver_bound(device) && playback_present(device.card_index) {
             attached = true;
-            if playback_present(device.card_index) || device.card_index.is_some() {
-                break;
-            }
+            break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
     if !attached {
         return Err("The MiniFuse audio driver did not come back.".into());
@@ -471,10 +500,14 @@ fn read_feature(fd: i32, selector: u8, channel: u8) -> Result<Option<bool>, Stri
 }
 
 pub fn driver_bound(device: &DeviceInfo) -> bool {
+    driver_bound_iface(device, 0)
+}
+
+fn driver_bound_iface(device: &DeviceInfo, iface: u8) -> bool {
     let path = PathBuf::from(&device.sysfs);
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let Some(parent) = path.parent() else { return false };
-    parent.join(format!("{name}:1.0")).join("driver").exists()
+    parent.join(format!("{name}:1.{iface}")).join("driver").exists()
 }
 
 fn card_index(device: &Path) -> Option<u32> {

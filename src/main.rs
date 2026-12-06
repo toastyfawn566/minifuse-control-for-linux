@@ -6,7 +6,7 @@ mod usb;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,6 +232,7 @@ enum UsbCmd {
 
 enum UsbEv {
     Snapshot(usb::Snapshot),
+    State(usb::Features),
     Note(String),
     Err(String),
 }
@@ -242,6 +243,9 @@ struct Edit {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|arg| arg == "--install-helper") {
+        install_helper();
+    }
     if std::env::args().any(|arg| arg == "--smoke") {
         match smoke() {
             Ok(text) => {
@@ -312,6 +316,7 @@ struct MfApp {
     rebind: Option<BindId>,
     scale_resize_pending: bool,
     device: Option<usb::DeviceInfo>,
+    feature_dev: Option<String>,
     features: usb::Features,
     playback_pcm: bool,
     driver_bound: bool,
@@ -393,6 +398,7 @@ impl MfApp {
             rebind: None,
             scale_resize_pending: (prefs.ui_scale - 1.0).abs() > 0.02,
             device: None,
+            feature_dev: None,
             features: usb::Features::default(),
             playback_pcm: false,
             driver_bound: false,
@@ -600,9 +606,14 @@ impl MfApp {
         let mut note = None;
         let mut usb_event = false;
         while let Ok(event) = self.usb_rx.try_recv() {
-            usb_event = true;
             match event {
+                UsbEv::State(features) => {
+                    if !self.hold_meter && Instant::now() >= self.quiet_until {
+                        self.features = features;
+                    }
+                }
                 UsbEv::Snapshot(snap) => {
+                    usb_event = true;
                     let ready = format!("{} ready, firmware {}.", snap.device.model.name, snap.device.firmware());
                     self.device = Some(snap.device);
                     self.features = snap.features;
@@ -613,8 +624,14 @@ impl MfApp {
                         self.status = ready;
                     }
                 }
-                UsbEv::Note(text) => note = Some(text),
-                UsbEv::Err(text) => self.status = text,
+                UsbEv::Note(text) => {
+                    usb_event = true;
+                    note = Some(text);
+                }
+                UsbEv::Err(text) => {
+                    usb_event = true;
+                    self.status = text;
+                }
             }
         }
         if let Some(text) = note {
@@ -622,13 +639,9 @@ impl MfApp {
         }
         if usb_event {
             self.hold_meter = false;
-            self.quiet_until = Instant::now() + Duration::from_secs(3);
-            self.graph = audio::discover(self.graph.capture.as_deref(), self.graph.playback.as_deref());
+            self.quiet_until = Instant::now() + Duration::from_millis(600);
             self.ensure_meter();
-            // A switch borrows the USB device, so the MIDI cable inside it drops.
-            self.midi_in.clear();
-            self.midi_out.clear();
-            self.last_ports = Instant::now() - Duration::from_secs(3);
+            self.last_ports = Instant::now() - Duration::from_secs(1);
         }
         self.note_faults();
         for event in self.audio.poll() {
@@ -643,7 +656,8 @@ impl MfApp {
         if self.last_graph.elapsed() > Duration::from_secs(1) {
             self.last_graph = Instant::now();
             self.graph = audio::discover(self.graph.capture.as_deref(), self.graph.playback.as_deref());
-            if let Some(fresh) = usb::list_devices().into_iter().find(|device| !device.model.installer) {
+            let found = usb::list_devices().into_iter().find(|device| !device.model.installer);
+            if let Some(fresh) = found {
                 self.playback_pcm = usb::playback_present(fresh.card_index);
                 self.driver_bound = usb::driver_bound(&fresh);
                 if self.driver_bound {
@@ -651,8 +665,14 @@ impl MfApp {
                     if self.status.starts_with("Looking") {
                         self.status = format!("{} ready, firmware {}.", fresh.model.name, fresh.firmware());
                     }
+                    if self.feature_dev.as_deref() != Some(fresh.sysfs.as_str()) && !self.hold_meter {
+                        self.feature_dev = Some(fresh.sysfs.clone());
+                        let _ = self.usb_tx.send(UsbCmd::Refresh);
+                    }
                 }
                 self.device = Some(fresh);
+            } else {
+                self.feature_dev = None;
             }
             self.ensure_profile();
             self.ensure_meter();
@@ -734,11 +754,12 @@ impl MfApp {
                 self.status = err;
             }
         }
+        let message = if message.len() >= 4 && message[0] & 0x80 == 0 { &message[1..] } else { message };
         if message.len() >= 3 && message[0] & 0xF0 == 0xB0 {
-            let on = message[2] >= 64;
-            // The MiniFuse already flipped its own switch and then sent the CC.
-            // Writing it back over USB only stalls the card.
-            let echo = self.midi_in.contains("MiniFuse");
+            let on = message[2] > 0;
+            // A CC from the MiniFuse is the unit reporting a button it already changed.
+            // Writing that same CC back over USB only stalls the card.
+            let echo = self.midi_in.to_ascii_lowercase().contains("minifuse");
             match message[1] {
                 102 if echo => self.show_switch(0, 0, on, "Input 1 Inst"),
                 103 if echo => self.show_switch(0, 1, on, "Input 2 Inst"),
@@ -792,6 +813,7 @@ impl MfApp {
 
     fn release_meter_for_switch(&mut self) {
         if std::path::Path::new("/dev/minifuse_cmd").exists() {
+            self.quiet_until = Instant::now() + Duration::from_millis(500);
             return;
         }
         self.hold_meter = true;
@@ -2362,17 +2384,73 @@ fn paired_input_gains(in1: Option<&Strip>, in2: Option<&Strip>, master_db: f32, 
     (side(in1, true), side(in2, false))
 }
 
+fn install_helper() -> ! {
+    let Some(script) = helper_script() else {
+        eprintln!("install-helper.sh was not found next to this program.");
+        std::process::exit(1);
+    };
+    let status = std::process::Command::new(&script).status().unwrap_or_else(|err| {
+        eprintln!("Could not run {}: {err}", script.display());
+        std::process::exit(1);
+    });
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+fn helper_script() -> Option<PathBuf> {
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        let bundled = PathBuf::from(appdir).join("usr/lib/minifuse-control/install-helper.sh");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for relative in [
+                "install-helper.sh",
+                "kmod/install-helper.sh",
+                "../lib/minifuse-control/install-helper.sh",
+                "../share/minifuse-control/install-helper.sh",
+            ] {
+                let candidate = dir.join(relative);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        for relative in ["kmod/install-helper.sh", "install-helper.sh"] {
+            let local = dir.join(relative);
+            if local.is_file() {
+                return Some(local);
+            }
+        }
+    }
+    None
+}
+
 fn spawn_usb() -> (Sender<UsbCmd>, Receiver<UsbEv>) {
     let (tx, rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
-            let event = match cmd {
-                UsbCmd::Refresh => match usb::read_snapshot() {
-                    Ok(snap) => UsbEv::Snapshot(snap),
+        loop {
+            let event = match rx.recv_timeout(Duration::from_millis(300)) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(features)) = usb::read_helper() {
+                        let _ = ev_tx.send(UsbEv::State(features));
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Ok(UsbCmd::Refresh) => match usb::read_helper() {
+                    Ok(Some(features)) => UsbEv::State(features),
+                    Ok(None) => match usb::read_snapshot() {
+                        Ok(snap) => UsbEv::Snapshot(snap),
+                        Err(err) => UsbEv::Err(err),
+                    },
                     Err(err) => UsbEv::Err(err),
                 },
-                UsbCmd::Set { selector, channel, on, label } => match usb::set_feature_fast(selector, channel, on) {
+                Ok(UsbCmd::Set { selector, channel, on, label }) => match usb::set_feature_fast(selector, channel, on) {
                     Ok(true) => UsbEv::Note(format!("{label} is {}.", if on { "on" } else { "off" })),
                     Ok(false) => match usb::set_feature(selector, channel, on) {
                         Ok(snap) => {

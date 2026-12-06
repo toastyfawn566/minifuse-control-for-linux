@@ -30,6 +30,29 @@ install -Dm755 target/release/minifuse-control ~/.local/bin/minifuse-control
 
 The program writes a menu entry the first time it runs.
 
+## Optional helper
+
+The download works without this. Switches still work. Two things need the helper in [`kmod/`](kmod/README.md):
+
+- A press on the MiniFuse moves that switch in the window.
+- A click in the app leaves the microphone open, instead of going quiet for about a second.
+
+It is a small kernel module. Each computer builds and signs its own, so Secure Boot stays on. The signing key is not in this repository. People who only run the AppImage can skip it.
+
+From a git checkout, after installing the kernel headers, `dkms`, `openssl`, and `mokutil`:
+
+```sh
+sudo ./kmod/install-helper.sh
+```
+
+From the AppImage:
+
+```sh
+sudo ./MiniFuse-Control-x86_64.AppImage --install-helper
+```
+
+Quit the app and open it again. Full steps, including what to do when a blue enrollment screen does or does not appear, are in [kmod/README.md](kmod/README.md).
+
 ## A new MiniFuse
 
 A unit that has never been opened still shows up as Arturia's installer drive. Switches, the mixer, and the DIN MIDI port stay unavailable until it enumerates as the audio interface. This app does not register the unit or make that switch.
@@ -64,4 +87,4 @@ The running version is shown from the USB device descriptor. This app does not w
 
 ## Playback and PipeWire
 
-Changing a switch asks PipeWire to let go of the card, sends the command, and hands the card back. The microphone goes quiet for that moment. Meters listen through PipeWire, so another program can record the MiniFuse at the same time. The system default output is not changed. This app does not install a kernel module, and it does not change Secure Boot.
+Without the optional helper, changing a switch asks PipeWire to let go of the card, sends the command, and hands the card back. The microphone goes quiet for that moment. With the helper installed, that gap does not happen. Meters listen through PipeWire, so another program can record the MiniFuse at the same time. The system default output is not changed. The app does not turn Secure Boot off.

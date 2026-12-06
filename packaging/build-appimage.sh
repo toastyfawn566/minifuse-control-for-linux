@@ -11,8 +11,11 @@ fi
 
 APP=$ROOT/AppDir
 rm -rf "$APP"
-mkdir -p "$APP/usr/bin" "$APP/usr/lib" "$APP/usr/share/applications"
+mkdir -p "$APP/usr/bin" "$APP/usr/lib/minifuse-control" "$APP/usr/share/applications"
 cp "$BIN" "$APP/usr/bin/minifuse-control"
+cp "$ROOT/kmod/install-helper.sh" "$ROOT/kmod/minifuse_cmd.c" "$ROOT/kmod/Makefile" \
+  "$ROOT/kmod/dkms.conf" "$ROOT/kmod/README.md" "$APP/usr/lib/minifuse-control/"
+chmod 755 "$APP/usr/lib/minifuse-control/install-helper.sh"
 cp /usr/lib/libasound.so.2 "$APP/usr/lib/" 2>/dev/null || cp /usr/lib64/libasound.so.2 "$APP/usr/lib/"
 cp "$ROOT/packaging/minifuse-control.desktop" "$APP/minifuse-control.desktop"
 cp "$ROOT/packaging/minifuse-control.desktop" "$APP/usr/share/applications/"
@@ -25,6 +28,7 @@ cp "$ROOT/packaging/minifuse-control.png" "$APP/usr/share/icons/hicolor/256x256/
 cat > "$APP/AppRun" << 'EOF'
 #!/bin/sh
 HERE=$(dirname "$(readlink -f "$0")")
+export APPDIR="$HERE"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/usr/bin/minifuse-control" "$@"
 EOF
