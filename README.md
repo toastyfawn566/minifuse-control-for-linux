@@ -4,6 +4,10 @@ An alternative to the MiniFuse Control Center for Linux, with MIDI control and e
 
 The sand wordmark is not Arturia's logo, and this app is not published by Arturia.
 
+<p align="center">
+  <a href="https://buymeacoffee.com/toastyfawn566"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48"></a>
+</p>
+
 ## Download
 
 Grab the AppImage, mark it executable, and run it:
@@ -25,6 +29,12 @@ install -Dm755 target/release/minifuse-control ~/.local/bin/minifuse-control
 ```
 
 The program writes a menu entry the first time it runs.
+
+## A new MiniFuse
+
+A unit that has never been opened still shows up as Arturia's installer drive. Switches, the mixer, and the DIN MIDI port stay unavailable until it enumerates as the audio interface. This app does not register the unit or make that switch.
+
+Plug it into Windows, install MiniFuse Control Center from that drive, and run the Windows app once with the MiniFuse connected. Unplug it afterward and it is ready here. The macOS Control Center does the same one-time step. A unit that already works as an audio interface on another computer can skip it.
 
 ## Screenshots
 
