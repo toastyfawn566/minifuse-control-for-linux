@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MiniFuse Control
+GenericName=Audio Interface Control
+Comment=Inputs, mixes, and MIDI for the Arturia MiniFuse
+Exec=minifuse-control
+Icon=audio-card
+Terminal=false
+Categories=AudioVideo;Audio;Midi;
+StartupWMClass=minifuse-control

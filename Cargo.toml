@@ -1,0 +1,23 @@
+[package]
+name = "minifuse-control"
+version = "1.0.0"
+edition = "2021"
+description = "Linux control center for the Arturia MiniFuse"
+license = "MIT"
+
+[patch.crates-io]
+eframe = { path = "third_party/eframe" }
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+libc = "0.2"
+midir = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
