@@ -2,7 +2,7 @@
 Type=Application
 Name=MiniFuse Control
 GenericName=Audio Interface Control
-Comment=Inputs, mixes, and MIDI for the Arturia MiniFuse
+Comment=An alternative to the MiniFuse Control Center for Linux, with MIDI control and extra everyday features.
 Exec=minifuse-control
 Icon=audio-card
 Terminal=false

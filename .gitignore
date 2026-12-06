@@ -1,3 +1,4 @@
 /target
+/AppDir
 **/*.rs.bk
 .DS_Store

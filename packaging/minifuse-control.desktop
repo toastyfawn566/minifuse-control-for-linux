@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MiniFuse Control
+GenericName=Audio Interface Control
+Comment=An alternative to the MiniFuse Control Center for Linux, with MIDI control and extra everyday features.
+Exec=minifuse-control
+Icon=minifuse-control
+Terminal=false
+Categories=AudioVideo;Audio;Midi;
+StartupWMClass=minifuse-control
+X-AppImage-Version=1.0.0
