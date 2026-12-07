@@ -39,6 +39,8 @@ The download works without this. Switches still work. Two things need the helper
 
 It is a small kernel module. Each computer builds and signs its own, so Secure Boot stays on. The signing key is not in this repository. People who only run the AppImage can skip it.
 
+Open the menu in the app and choose Updates. That window says whether the helper is installed. If it is missing, Install helper asks for your password and runs the installer.
+
 From a git checkout, after installing the kernel headers, `dkms`, `openssl`, and `mokutil`:
 
 ```sh

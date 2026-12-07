@@ -6,6 +6,7 @@ mod usb;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -307,6 +308,8 @@ struct MfApp {
     resize_open: bool,
     language_open: bool,
     updates_open: bool,
+    helper_note: Arc<Mutex<String>>,
+    helper_busy: Arc<AtomicBool>,
     phantom_prompt: bool,
     preset_open: bool,
     save_as_open: bool,
@@ -389,6 +392,8 @@ impl MfApp {
             resize_open: false,
             language_open: false,
             updates_open: false,
+            helper_note: Arc::new(Mutex::new(String::new())),
+            helper_busy: Arc::new(AtomicBool::new(false)),
             phantom_prompt: false,
             preset_open: false,
             save_as_open: false,
@@ -1929,7 +1934,27 @@ impl MfApp {
         }
         if self.updates_open {
             egui::Window::new(self.t("Updates")).id(egui::Id::unique("updates-window")).collapsible(false).show(ctx, |ui| {
+                ui.set_min_width(420.0);
                 ui.label(self.t("This build does not download application or firmware updates."));
+                ui.add_space(8.0);
+                let installed = std::path::Path::new("/dev/minifuse_cmd").exists();
+                if installed {
+                    ui.label(self.t("The kernel helper is installed."));
+                } else {
+                    ui.label(self.t("The kernel helper is not installed."));
+                    ui.label(self.t("A switch click mutes the microphone for about a second, and the hardware buttons do not move the switches here."));
+                    ui.add_space(6.0);
+                    let busy = self.helper_busy.load(Ordering::Relaxed);
+                    if ui.add_enabled(!busy, egui::Button::new(self.t("Install helper"))).clicked() {
+                        self.start_helper_install();
+                    }
+                }
+                let note = self.helper_note.lock().map(|text| text.clone()).unwrap_or_default();
+                if !note.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(self.helper_note_label(&note));
+                }
+                ui.add_space(8.0);
                 if ui.button(self.t("Cancel")).clicked() {
                     self.updates_open = false;
                 }
@@ -2382,6 +2407,113 @@ fn paired_input_gains(in1: Option<&Strip>, in2: Option<&Strip>, master_db: f32, 
         if left_side { lin * (1.0 - pan.max(0.0)) } else { lin * (1.0 + pan.min(0.0)) }
     };
     (side(in1, true), side(in2, false))
+}
+
+impl MfApp {
+    fn helper_note_label(&self, note: &str) -> String {
+        match note {
+            "The kernel helper is installed." => self.t("The kernel helper is installed.").to_string(),
+            "Installing the helper…" => self.t("Installing the helper…").to_string(),
+            "The install script was not found next to this program." => {
+                self.t("The install script was not found next to this program.").to_string()
+            }
+            "The helper was not installed." => self.t("The helper was not installed.").to_string(),
+            "The helper install finished. Open this window again after the next boot if the device file is not there yet." => {
+                self.t("The helper install finished. Open this window again after the next boot if the device file is not there yet.").to_string()
+            }
+            other => other.to_string(),
+        }
+    }
+
+    fn start_helper_install(&mut self) {
+        if self.helper_busy.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(script) = helper_script() else {
+            self.helper_busy.store(false, Ordering::Relaxed);
+            if let Ok(mut note) = self.helper_note.lock() {
+                *note = "The install script was not found next to this program.".to_string();
+            }
+            return;
+        };
+        if let Ok(mut note) = self.helper_note.lock() {
+            *note = "Installing the helper…".to_string();
+        }
+        let note = Arc::clone(&self.helper_note);
+        let busy = Arc::clone(&self.helper_busy);
+        std::thread::spawn(move || {
+            let result = run_helper_install(&script);
+            if let Ok(mut slot) = note.lock() {
+                *slot = result;
+            }
+            busy.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
+fn run_helper_install(script: &std::path::Path) -> String {
+    let mut command = match helper_terminal() {
+        Some(terminal) => terminal_install_command(&terminal, script),
+        None => {
+            let mut command = std::process::Command::new("pkexec");
+            command.arg("/bin/sh").arg(script);
+            command
+        }
+    };
+    match command.output() {
+        Ok(_) if std::path::Path::new("/dev/minifuse_cmd").exists() => "The kernel helper is installed.".into(),
+        Ok(output) if !output.status.success() => {
+            let text = install_output(&output);
+            if text.is_empty() {
+                "The helper was not installed.".into()
+            } else {
+                text
+            }
+        }
+        Ok(_) => "The helper install finished. Open this window again after the next boot if the device file is not there yet.".into(),
+        Err(err) => format!("Could not start the helper install ({err})."),
+    }
+}
+
+fn install_output(output: &std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !err.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    text
+}
+
+fn helper_terminal() -> Option<PathBuf> {
+    ["/usr/bin/konsole", "/usr/bin/kitty", "/usr/bin/alacritty", "/usr/bin/gnome-terminal", "/usr/bin/xterm"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+fn terminal_install_command(terminal: &std::path::Path, script: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(terminal);
+    match terminal.file_name().and_then(|name| name.to_str()) {
+        Some("gnome-terminal") => {
+            command.args(["--wait", "--", "pkexec", "/bin/sh"]).arg(script);
+        }
+        Some("konsole") => {
+            command.args(["--hold", "-e", "pkexec", "/bin/sh"]).arg(script);
+        }
+        Some("kitty") => {
+            command.args(["--hold", "pkexec", "/bin/sh"]).arg(script);
+        }
+        Some("xterm") => {
+            command.args(["-hold", "-e", "pkexec", "/bin/sh"]).arg(script);
+        }
+        _ => {
+            command.arg("-e").args(["pkexec", "/bin/sh"]).arg(script);
+        }
+    }
+    command
 }
 
 fn install_helper() -> ! {

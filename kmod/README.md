@@ -39,6 +39,10 @@ sudo dnf install dkms openssl mokutil kernel-devel
 
 On Arch-family systems the header package name follows the kernel, such as `linux-headers` or `linux-cachyos-headers`. Install the one that matches `uname -r`.
 
+## Install from the app
+
+Open the menu and choose Updates. The window says whether the helper is installed. If it is missing, Install helper asks for your password and runs the same installer as the commands below.
+
 ## Install from a git checkout
 
 From the repository root:
